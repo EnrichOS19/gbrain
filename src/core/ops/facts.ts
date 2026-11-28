@@ -36,6 +36,7 @@ import { isAvailable } from '../ai/gateway.ts';
 import { ENTITY_HINTS_CAP } from '../facts/extract.ts';
 import { parseTtlShorthand } from '../facts/ttl-parse.ts';
 import { MEMORY_VERBS_VERSION } from '../verbs.ts';
+import { rankFactsByQuery } from './query-overlap.ts';
 import type { SearchResult } from '../types.ts';
 import type { BrainEngine, FactRow } from '../engine.ts';
 import { MIN_TRUST_PARAM, resolveReadEligibility } from '../eligibility/policy.ts';
@@ -402,6 +403,15 @@ const recall: Operation = {
     // engines, keyed on `source` not `fact` text) — this client-side
     // filter is belt-and-braces defense in depth, not the primary guard.
     rows = rows.filter((r) => !(AUDIT_ROW_SOURCES as readonly string[]).includes(r.source));
+
+    // A query with no entity filter used to return the newest facts in the
+    // brain, then the budget packer kept that prefix. An old fact that shares
+    // no words with the question then beat the page the question names.
+    // Facts that share nothing stay, after the matches.
+    const queryForRank = typeof p.query === 'string' ? p.query : '';
+    if (queryForRank.trim() && !entityParam && !sessionParam && p.supersessions !== true) {
+      rows = rankFactsByQuery(rows, queryForRank);
+    }
 
     // Engines apply grep in SQL (pre-limit). This client-side pass stays only
     // as the filter for the supersessions branch, which bypasses FactListOpts.
