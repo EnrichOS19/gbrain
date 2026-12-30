@@ -15,7 +15,7 @@
 
 import type { BrainEngine } from '../engine.ts';
 import type { Notice } from '../agent-output.ts';
-import { readMentionPolicy } from './policy.ts';
+import { readMentionPolicy, type MentionPolicy } from './policy.ts';
 import { MENTION_EXTRACTOR_VERSION } from './pass.ts';
 
 export type CoverageState = 'complete' | 'pending' | 'disabled' | 'type_not_linkable' | 'failed';
@@ -34,10 +34,16 @@ const toIso = (v: unknown): string | null => {
 };
 
 /** Coverage over `sourceIds` (the caller's permitted sources). */
-export async function readMentionCoverage(engine: Pick<BrainEngine, 'executeRaw' | 'getConfig'>, sourceIds: string[]): Promise<MentionCoverage> {
-  const policy = await readMentionPolicy(engine);
-  const rows = await engine.executeRaw<{ source_id: string; state: string; pending: number; counted_at: unknown; last_pass_at: unknown }>(
-    `SELECT source_id, state, pending, counted_at, last_pass_at FROM mention_index_status WHERE source_id = ANY($1::text[])`, [sourceIds]);
+export async function readMentionCoverage(
+  engine: Pick<BrainEngine, 'executeRaw' | 'getConfig'>,
+  sourceIds: string[],
+  opts: { policy?: MentionPolicy } = {},
+): Promise<MentionCoverage> {
+  const [policy, rows] = await Promise.all([
+    opts.policy ? Promise.resolve(opts.policy) : readMentionPolicy(engine),
+    engine.executeRaw<{ source_id: string; state: string; pending: number; counted_at: unknown; last_pass_at: unknown }>(
+      `SELECT source_id, state, pending, counted_at, last_pass_at FROM mention_index_status WHERE source_id = ANY($1::text[])`, [sourceIds]),
+  ]);
   const bySource = new Map(rows.map(r => [r.source_id, r]));
   let pending = 0;
   let failed = false;

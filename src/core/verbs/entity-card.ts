@@ -28,7 +28,7 @@ import { slugify } from '../entities/resolve.ts';
 import { safeSynopsis } from '../context/retrieval-reflex.ts';
 import { stampEvidence, markKeywordHits } from '../search/evidence.ts';
 import type { Link, SearchResult } from '../types.ts';
-import { loadLinkableTypes } from '../mentions/policy.ts';
+import { loadLinkableTypes, type MentionPolicy, type PackTypes } from '../mentions/policy.ts';
 import { readMentionCoverage, type MentionCoverage } from '../mentions/coverage.ts';
 import { encodeCursor, readReferrerGroups, PAGE_DEFAULT_LIMIT, type ReferenceRow } from '../mentions/referrers.ts';
 
@@ -130,6 +130,11 @@ export interface EntityCardOpts {
   includeReferences?: boolean;
   /** The serving surface ceiling; on `verbs` a continuation names the starter surface. */
   surfaceCeiling?: 'verbs' | 'starter' | 'full';
+  /** Optional preloaded source-level config shared across batch card builds (context_pack). */
+  preloaded?: {
+    excludePrivate?: boolean;
+    linkable?: { types: string[]; pack: PackTypes | null; policy?: MentionPolicy };
+  };
 }
 
 interface CardPageRow {
@@ -165,10 +170,6 @@ export async function buildEntityCard(
   // the shared helper; local (remote:false) callers are unchanged. Covers
   // entity, context_pack, and delta (all route through buildEntityCard).
   const { resolveExcludePrivatePages, privatePagesFilterFragment } = await import('../search/private-visibility.ts');
-  const excludePrivate = await resolveExcludePrivatePages(engine, opts.remote ? undefined : false);
-  // Predicate text lives ONCE (private-visibility.ts) — both card queries
-  // below select `FROM pages` unaliased, so qualify with the table name.
-  const privatePredicate = excludePrivate ? ` AND ${privatePagesFilterFragment('pages')}` : '';
 
   const norm = normalizeAlias(trimmed);
   const titleLc = trimmed.toLowerCase();
@@ -186,15 +187,26 @@ export async function buildEntityCard(
     if (prev === undefined || rank < prev) rankBySlug.set(s, rank);
   };
 
-  // Arm 1 — alias-first. Guarded: pre-migration brains lack page_aliases.
-  if (norm) {
-    try {
-      const aliasMap = await engine.resolveAliases([norm], { sourceId });
-      for (const hit of aliasMap.get(norm) ?? []) consider(hit.slug, ARM_ALIAS);
-    } catch {
-      /* no page_aliases table — degrade to arm 2 [E3] */
-    }
-  }
+  // Wave 1 (parallel): resolve privacy gate, Arm 1 aliases, and source linkable types together.
+  const [excludePrivate, aliasHits, linkableInfo] = await Promise.all([
+    opts.preloaded?.excludePrivate !== undefined
+      ? Promise.resolve(opts.preloaded.excludePrivate)
+      : resolveExcludePrivatePages(engine, opts.remote ? undefined : false),
+    norm
+      ? engine.resolveAliases([norm], { sourceId })
+          .then(aliasMap => aliasMap.get(norm) ?? [])
+          .catch(() => [] as Array<{ slug: string }>)
+      : Promise.resolve([] as Array<{ slug: string }>),
+    opts.preloaded?.linkable !== undefined
+      ? Promise.resolve(opts.preloaded.linkable)
+      : loadLinkableTypes(engine, sourceId).catch(() => ({ types: [] as string[], pack: null as PackTypes | null, policy: undefined as MentionPolicy | undefined })),
+  ]);
+
+  // Predicate text lives ONCE (private-visibility.ts) — both card queries
+  // below select `FROM pages` unaliased, so qualify with the table name.
+  const privatePredicate = excludePrivate ? ` AND ${privatePagesFilterFragment('pages')}` : '';
+
+  for (const hit of aliasHits) consider(hit.slug, ARM_ALIAS);
 
   // Arm 2 — exact title / exact slug / slug-suffix, with the columns the
   // card's tie-break needs. Guarded like the reflex.
@@ -241,7 +253,7 @@ export async function buildEntityCard(
   // prefer a linkable entity page (the source pack's entity types) over
   // transcript/note containers. Recency remains the final tie-break within
   // the same match shape.
-  const { types: linkable } = await loadLinkableTypes(engine, sourceId).catch(() => ({ types: [] as string[], pack: null }));
+  const { types: linkable, pack: loadedPack, policy: loadedPolicy } = linkableInfo;
   const entityTypes = new Set(linkable);
   const candidates = [...rankBySlug.entries()]
     .map(([s, rank]) => ({ slug: s, rank, row: rowBySlug.get(s) }))
@@ -254,9 +266,16 @@ export async function buildEntityCard(
       || lastTouchedMs(b.row) - lastTouchedMs(a.row));
 
   if (candidates.length === 0) {
+    const [suggestions, coverage] = await Promise.all([
+      nearMissSuggestions(engine, sourceId, trimmed, excludePrivate),
+      opts.includeReferences
+        ? readMentionCoverage(engine, [sourceId], { policy: loadedPolicy }).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
     return {
-      found: false, suggestions: await nearMissSuggestions(engine, sourceId, trimmed, excludePrivate),
-      ...(opts.includeReferences ? { coverage: await readMentionCoverage(engine, [sourceId]).catch(() => undefined) } : {}),
+      found: false,
+      suggestions,
+      ...(opts.includeReferences ? { coverage } : {}),
     };
   }
 
@@ -268,8 +287,13 @@ export async function buildEntityCard(
     create_safety: 'exists',
   }));
 
-  const card = await assembleCard(engine, sourceId, best.row, opts.remote, excludePrivate);
-  if (opts.includeReferences) Object.assign(card, await cardReferences(engine, sourceId, best.row, opts, excludePrivate, entityTypes));
+  const [card, refs] = await Promise.all([
+    assembleCard(engine, sourceId, best.row, opts.remote, excludePrivate),
+    opts.includeReferences
+      ? cardReferences(engine, sourceId, best.row, opts, excludePrivate, entityTypes, loadedPack, loadedPolicy)
+      : Promise.resolve(null),
+  ]);
+  if (refs) Object.assign(card, refs);
   return {
     found: true,
     card,
@@ -288,13 +312,30 @@ function exactMatchPreference(row: CardPageRow, exactSlugs: string[], entityType
  * truncated group, and the source's mention coverage. Fail-soft: a failed
  * read leaves the card without them rather than failing the lookup.
  */
-async function cardReferences(engine: BrainEngine, sourceId: string, row: CardPageRow, opts: EntityCardOpts, excludePrivate: boolean,
-  entityTypes: ReadonlySet<string>): Promise<Pick<EntityCard, 'referenced_by_count' | 'referenced_by' | 'coverage'>> {
+async function cardReferences(
+  engine: BrainEngine,
+  sourceId: string,
+  row: CardPageRow,
+  opts: EntityCardOpts,
+  excludePrivate: boolean,
+  entityTypes: ReadonlySet<string>,
+  preloadedPack?: PackTypes | null,
+  preloadedPolicy?: MentionPolicy,
+): Promise<Pick<EntityCard, 'referenced_by_count' | 'referenced_by' | 'coverage'>> {
   try {
-    const { pack } = await loadLinkableTypes(engine, sourceId);
-    const { total, groups } = await readReferrerGroups(engine, { slug: row.slug, sourceId, referrerSources: [sourceId], excludePrivate, pack,
-      keepVisibility: opts.remote ? ['world'] : ['private', 'world'] });
-    let coverage = await readMentionCoverage(engine, [sourceId]);
+    let pack = preloadedPack;
+    let policy = preloadedPolicy;
+    if (pack === undefined) {
+      const loaded = await loadLinkableTypes(engine, sourceId, { policy });
+      pack = loaded.pack;
+      policy = loaded.policy;
+    }
+    const [{ total, groups }, rawCoverage] = await Promise.all([
+      readReferrerGroups(engine, { slug: row.slug, sourceId, referrerSources: [sourceId], excludePrivate, pack,
+        keepVisibility: opts.remote ? ['world'] : ['private', 'world'] }),
+      readMentionCoverage(engine, [sourceId], { policy }),
+    ]);
+    let coverage = rawCoverage;
     if (coverage.state !== 'disabled' && !entityTypes.has(row.type ?? '')) coverage = { ...coverage, state: 'type_not_linkable', degraded: true };
     const referenced_by = groups.map((g): ReferenceGroupView => {
       const rows = g.rows.map(({ source_id: _s, ...rest }) => rest);
@@ -338,7 +379,9 @@ async function assembleCard(
   // readable: the same private-page and private-origin predicates get_backlinks
   // applies, so a private or derived page never surfaces its slug, its
   // links.context sentence, or a count.
-  const [aka, outLinks, inEdges, backlinkCount, timeline, facts, activeFactCount] = await Promise.all([
+  const summary = safeSynopsis(row, { keepVisibility: remote ? ['world'] : ['private', 'world'] });
+
+  const [aka, outLinks, inEdges, backlinkCount, timeline, facts, activeFactCount, relationshipNote, loopRows] = await Promise.all([
     engine
       .executeRaw<{ alias_norm: string }>(
         `SELECT alias_norm FROM page_aliases WHERE source_id = $1 AND slug = $2 ORDER BY alias_norm`,
@@ -395,6 +438,31 @@ async function assembleCard(
       )
       .then(rs => Number(rs[0]?.n ?? 0))
       .catch(() => null),
+    loadRelationshipNotes(engine, [{ slug: pageSlug, source_id: sourceId, summary }], { excludePrivate })
+      .then(m => m.get(relationshipNoteKey(sourceId, pageSlug)))
+      .catch(() => undefined),
+    engine.executeRaw<{
+      id: number;
+      loop_type: string;
+      summary: string;
+      due_at: string | null;
+      last_activity_at: string;
+      fact_id: number | null;
+    }>(
+      `SELECT id, loop_type, summary, due_at, last_activity_at, fact_id
+       FROM open_loops
+       WHERE status = 'open' AND counterparty_slug = $1 AND source_id = $2
+       ORDER BY last_activity_at DESC
+       LIMIT ${OPEN_THREADS_CAP}`,
+      [pageSlug, sourceId],
+    ).catch(() => [] as Array<{
+      id: number;
+      loop_type: string;
+      summary: string;
+      due_at: string | null;
+      last_activity_at: string;
+      fact_id: number | null;
+    }>),
   ]);
 
   // Live relationships first so ended ones never push a current edge past the cap.
@@ -415,56 +483,33 @@ async function assembleCard(
     ...[...outCandidates].sort((a, b) => rank(a.status) - rank(b.status)),
     ...[...inCandidates].sort((a, b) => rank(a.status) - rank(b.status)),
   ].slice(0, EDGE_CAP);
-  const summary = safeSynopsis(row, { keepVisibility: remote ? ['world'] : ['private', 'world'] });
-  const relationshipNote = await loadRelationshipNotes(engine, [{ slug: pageSlug, source_id: sourceId, summary }], { excludePrivate })
-    .then(m => m.get(relationshipNoteKey(sourceId, pageSlug))).catch(() => undefined);
 
   // Open threads (best-effort v1): open-loop rows first (v0.47 — richest:
   // direction, due, loop_id), then active commitment facts NOT already
   // represented by a loop, then recent timeline entries; capped together.
   const openThreads: EntityOpenThread[] = [];
   const loopFactIds = new Set<number>();
-  try {
-    // Zero-LLM, indexed lookup — stays inside the p99<100ms budget.
-    const loopRows = await engine.executeRaw<{
-      id: number;
-      loop_type: string;
-      summary: string;
-      due_at: string | null;
-      last_activity_at: string;
-      fact_id: number | null;
-    }>(
-      `SELECT id, loop_type, summary, due_at, last_activity_at, fact_id
-       FROM open_loops
-       WHERE status = 'open' AND counterparty_slug = $1 AND source_id = $2
-       ORDER BY last_activity_at DESC
-       LIMIT ${OPEN_THREADS_CAP}`,
-      [pageSlug, sourceId],
-    );
-    for (const l of loopRows) {
-      if (l.fact_id !== null) loopFactIds.add(Number(l.fact_id));
-      const direction: EntityOpenThread['direction'] =
-        l.loop_type === 'commitment_owed_by_me'
-          ? 'owed_by_me'
-          : l.loop_type === 'commitment_owed_to_me'
-            ? 'owed_to_me'
-            : l.loop_type === 'unanswered_inbound'
-              ? 'my_turn'
-              : 'their_turn';
-      openThreads.push({
-        kind: 'commitment',
-        text: l.summary,
-        date: typeof l.last_activity_at === 'string' ? l.last_activity_at : new Date(l.last_activity_at).toISOString(),
-        direction,
-        due: l.due_at ? (typeof l.due_at === 'string' ? l.due_at : new Date(l.due_at).toISOString()) : null,
-        counterparty: pageSlug,
-        status: 'open',
-        loop_id: Number(l.id),
-      });
-      if (openThreads.length >= OPEN_THREADS_CAP) break;
-    }
-  } catch {
-    /* pre-v144 brains have no open_loops table — facts path below covers it */
+  for (const l of loopRows) {
+    if (l.fact_id !== null) loopFactIds.add(Number(l.fact_id));
+    const direction: EntityOpenThread['direction'] =
+      l.loop_type === 'commitment_owed_by_me'
+        ? 'owed_by_me'
+        : l.loop_type === 'commitment_owed_to_me'
+          ? 'owed_to_me'
+          : l.loop_type === 'unanswered_inbound'
+            ? 'my_turn'
+            : 'their_turn';
+    openThreads.push({
+      kind: 'commitment',
+      text: l.summary,
+      date: typeof l.last_activity_at === 'string' ? l.last_activity_at : new Date(l.last_activity_at).toISOString(),
+      direction,
+      due: l.due_at ? (typeof l.due_at === 'string' ? l.due_at : new Date(l.due_at).toISOString()) : null,
+      counterparty: pageSlug,
+      status: 'open',
+      loop_id: Number(l.id),
+    });
+    if (openThreads.length >= OPEN_THREADS_CAP) break;
   }
   for (const f of facts) {
     if (openThreads.length >= OPEN_THREADS_CAP) break;
