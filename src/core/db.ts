@@ -123,6 +123,39 @@ export function _resetMaxLifetimeWarningForTests(): void {
   warnedBadMaxLifetime = false;
 }
 
+const DEFAULT_IDLE_TIMEOUT_S = 20;
+let warnedBadIdleTimeout = false;
+/** Test-only: reset the warn-once latch. */
+export function _resetIdleTimeoutWarningForTests(): void {
+  warnedBadIdleTimeout = false;
+}
+
+/**
+ * Client-pool connection idle timeout in seconds for every postgres() call site
+ * (module singleton, engine instance pool, ConnectionManager read + direct
+ * pools). Defaults to 20s so short-lived CLI commands stay unchanged; long-lived
+ * `gbrain serve` processes can set `GBRAIN_POOL_IDLE_TIMEOUT_S=300` (or `0` to
+ * disable idle close) to avoid TCP+TLS reconnect spikes against remote Postgres.
+ */
+export function resolveIdleTimeoutSeconds(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.GBRAIN_POOL_IDLE_TIMEOUT_S;
+  if (raw !== undefined && raw !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0) {
+      return parsed;
+    }
+    if (!warnedBadIdleTimeout) {
+      warnedBadIdleTimeout = true;
+      process.stderr.write(
+        `[gbrain] Ignoring invalid GBRAIN_POOL_IDLE_TIMEOUT_S=${JSON.stringify(raw)} (want a non-negative integer of seconds; 0 disables); using default ${DEFAULT_IDLE_TIMEOUT_S}s\n`,
+      );
+    }
+  }
+  return DEFAULT_IDLE_TIMEOUT_S;
+}
+
 /**
  * Client-pool connection max lifetime for every postgres() call site
  * (module singleton, engine instance pool, ConnectionManager read + direct
@@ -289,7 +322,7 @@ export async function connect(config: EngineConfig, hooks: { onpoisoned?: (statu
     const timeouts = resolveSessionTimeouts();
     const opts: Record<string, unknown> = {
       max: resolvePoolSize(),
-      idle_timeout: 20,
+      idle_timeout: resolveIdleTimeoutSeconds(),
       connect_timeout: 10,
       // Explicit (matches the postgres.js implicit default; GBRAIN_POOL_MAX_LIFETIME_S overrides).
       max_lifetime: resolveMaxLifetimeSeconds(),
