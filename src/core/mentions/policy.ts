@@ -113,8 +113,10 @@ export async function loadSourcePack(engine: Pick<BrainEngine, 'getConfig'>, sou
 }
 
 export async function loadLinkableTypes(engine: Pick<BrainEngine, 'getConfig'>, sourceId: string,
-  opts: { strict?: boolean; policy?: MentionPolicy } = {}): Promise<{ types: string[]; pack: PackTypes | null }> {
-  const policy = opts.policy ?? await readMentionPolicy(engine);
-  const pack = await loadSourcePack(engine, sourceId, opts);
-  return { types: linkableTypesFor(pack, policy), pack };
+  opts: { strict?: boolean; policy?: MentionPolicy } = {}): Promise<{ types: string[]; pack: PackTypes | null; policy: MentionPolicy }> {
+  const [policy, pack] = await Promise.all([
+    opts.policy ? Promise.resolve(opts.policy) : readMentionPolicy(engine),
+    loadSourcePack(engine, sourceId, opts),
+  ]);
+  return { types: linkableTypesFor(pack, policy), pack, policy };
 }

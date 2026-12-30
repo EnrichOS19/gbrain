@@ -38,6 +38,8 @@ import { volunteerContext, type VolunteeredPage } from './volunteer.ts';
 import { getBrainHotMemoryMeta } from '../facts/meta-hook.ts';
 import { collapseHotFacts } from '../facts/capture-dedup.ts';
 import { buildEntityCard, type EntityCard, type EntityOpenThread } from '../verbs/entity-card.ts';
+import { loadLinkableTypes, type MentionPolicy, type PackTypes } from '../mentions/policy.ts';
+import { resolveExcludePrivatePages } from '../search/private-visibility.ts';
 import { estimateTokens } from '../search/token-budget.ts';
 import type { DecideSlotMeta } from '../search/decide-stage.ts';
 
@@ -477,11 +479,16 @@ async function fetchHotFacts(
   }
 }
 
+/** Max concurrent entity card builds inside `assemblePack` on pooled Postgres. */
+const PACK_POSTGRES_CONCURRENCY = 4;
+
 /**
  * pack mode — session-start / post-compaction bundle for a set of standing
  * entities: entity cards + open-threads + hot facts. World-only by default;
- * include_private widens the card + facts arms in lockstep. Sequential card
- * builds (PGLite is single-connection) so a deadline keeps the cards already built.
+ * include_private widens the card + facts arms in lockstep. On PGLite
+ * (single-connection) cards build sequentially so a deadline keeps the cards
+ * already built; on Postgres (pooled) cards build with bounded concurrency in
+ * parallel with hot-facts fetch while preserving deterministic entity order.
  */
 async function assemblePack(
   engine: BrainEngine,
@@ -493,7 +500,8 @@ async function assemblePack(
     .filter((e) => typeof e === 'string' && e.trim())
     .slice(0, maxEntities);
 
-  const acc: { cards: EntityCard[]; facts: TurnContextFact[] } = { cards: [], facts: [] };
+  const cardSlots: Array<EntityCard | undefined> = new Array(entities.length);
+  const acc: { facts: TurnContextFact[] } = { facts: [] };
   // Cooperative deadline (perf review): raceDeadline abandons but cannot stop
   // the build, and on PGLite's single connection orphaned card queries would
   // queue AHEAD of the caller's next work. Check between iterations so no new
@@ -501,11 +509,58 @@ async function assemblePack(
   const deadlineAt =
     typeof opts.deadlineMs === 'number' && opts.deadlineMs > 0 ? Date.now() + opts.deadlineMs : null;
   const build = (async () => {
-    for (const name of entities) {
+    if (deadlineAt !== null && Date.now() >= deadlineAt) return;
+    const isPostgres = engine.kind === 'postgres';
+    // Start hot-facts immediately on pooled Postgres (independent of entity cards).
+    const factsPromise = isPostgres
+      ? fetchHotFacts(engine, opts, remote).then((f) => { acc.facts = f; })
+      : null;
+
+    const preloaded = entities.length > 0
+      ? await (async () => {
+          const [excludePrivate, linkable] = await Promise.all([
+            resolveExcludePrivatePages(engine, remote ? undefined : false),
+            loadLinkableTypes(engine, opts.sourceId).catch(() => ({
+              types: [] as string[],
+              pack: null as PackTypes | null,
+              policy: undefined as MentionPolicy | undefined,
+            })),
+          ]);
+          return { excludePrivate, linkable };
+        })()
+      : undefined;
+
+    if (isPostgres) {
+      let nextIdx = 0;
+      const workerCount = Math.min(PACK_POSTGRES_CONCURRENCY, entities.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (true) {
+          if (deadlineAt !== null && Date.now() >= deadlineAt) return;
+          const idx = nextIdx++;
+          if (idx >= entities.length) return;
+          try {
+            const res = await buildEntityCard(engine, opts.sourceId, entities[idx], {
+              remote,
+              preloaded,
+            });
+            if (res.found && res.card) cardSlots[idx] = res.card;
+          } catch {
+            /* fail-soft: skip this entity */
+          }
+        }
+      });
+      await Promise.all([factsPromise, ...workers]);
+      return;
+    }
+
+    for (let idx = 0; idx < entities.length; idx++) {
       if (deadlineAt !== null && Date.now() >= deadlineAt) return;
       try {
-        const res = await buildEntityCard(engine, opts.sourceId, name, { remote });
-        if (res.found && res.card) acc.cards.push(res.card);
+        const res = await buildEntityCard(engine, opts.sourceId, entities[idx], {
+          remote,
+          preloaded,
+        });
+        if (res.found && res.card) cardSlots[idx] = res.card;
       } catch {
         /* fail-soft: skip this entity */
       }
@@ -516,10 +571,10 @@ async function assemblePack(
 
   const degradedReason = await raceDeadline(build, opts.deadlineMs);
   // Snapshot copies (adversarial review P3): on a deadline return, `build` is
-  // still running and keeps MUTATING acc — a live array reference in the
-  // response could diverge from the rendered text after the first await
-  // downstream. Copies freeze the delivered view.
-  const cards = [...acc.cards];
+  // still running and keeps MUTATING cardSlots/acc — a live array reference in
+  // the response could diverge from the rendered text after the first await
+  // downstream. Copies freeze the delivered view in deterministic entity order.
+  const cards = cardSlots.filter((c): c is EntityCard => c !== undefined);
   const facts = [...acc.facts];
   // `since` filter (adversarial review: was documented but dead) — open-thread
   // events are cut to those after the cursor, matching the verb contract.
