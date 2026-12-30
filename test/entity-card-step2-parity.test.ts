@@ -18,8 +18,13 @@ import { dispatchToolCall } from '../src/mcp/dispatch.ts';
 let engine: PGLiteEngine;
 const config = { engine: 'pglite' } as any;
 
-const put = (slug: string, content: string) =>
-  dispatchToolCall(engine, 'put_page', { slug, content }, { remote: false, sourceId: 'default', config });
+const put = async (slug: string, content: string) => {
+  const res = await dispatchToolCall(engine, 'put_page', { slug, content }, { remote: false, sourceId: 'default', config });
+  if (res.isError) {
+    throw new Error(`fixture put_page failed for ${slug}: ${JSON.stringify(res)}`);
+  }
+  return res;
+};
 
 beforeAll(async () => {
   engine = new PGLiteEngine();
@@ -197,5 +202,89 @@ describe('ENR-18407 Step 2 parity, dedup and bounded pack concurrency', () => {
     expect(pgPriv).toEqual(seqPriv);
     expect(pgPriv.cards?.map((c) => c.entity.slug)).toEqual(entities);
     expect(pgPriv.text).toContain('PRIVATE_FACT_ALPHA');
+  });
+
+  test('overlapping mixed-permission concurrent calls never leak private pages, backlinks or facts', async () => {
+    const entities = [
+      'people/alpha',
+      'people/beta',
+      'people/gamma',
+      'people/secret-person',
+    ];
+    const spy = createSpyEngine(engine, {
+      kind: 'postgres',
+      delayBySlug: { 'people/alpha': 15, 'people/secret-person': 10 },
+    });
+
+    // Solo baselines on the pooled-postgres code path.
+    const soloPublicPack = await assembleTurnContext(spy.engine, {
+      mode: 'pack',
+      sourceId: 'default',
+      entities,
+      includePrivate: false,
+      sessionId: 'solo-public',
+    });
+    const soloPrivatePack = await assembleTurnContext(spy.engine, {
+      mode: 'pack',
+      sourceId: 'default',
+      entities,
+      includePrivate: true,
+      sessionId: 'solo-private',
+    });
+    const soloPublicCard = await buildEntityCard(spy.engine, 'default', 'people/alpha', {
+      remote: true,
+      includeReferences: true,
+    });
+    const soloPrivateCard = await buildEntityCard(spy.engine, 'default', 'people/alpha', {
+      remote: false,
+      includeReferences: true,
+    });
+
+    expect(soloPublicPack.text).not.toContain('PRIVATE_FACT_ALPHA');
+    expect(soloPrivatePack.text).toContain('PRIVATE_FACT_ALPHA');
+    expect(soloPublicCard.card?.active_fact_count).toBe(1);
+    expect(soloPrivateCard.card?.active_fact_count).toBe(2);
+
+    // 10 overlapping concurrent rounds interleaving restricted + private callers.
+    for (let round = 0; round < 10; round++) {
+      const [pubPack, privPack, pubCard, privCard, pubSecret, privSecret] = await Promise.all([
+        assembleTurnContext(spy.engine, {
+          mode: 'pack',
+          sourceId: 'default',
+          entities,
+          includePrivate: false,
+          sessionId: `mix-pub-${round}`,
+        }),
+        assembleTurnContext(spy.engine, {
+          mode: 'pack',
+          sourceId: 'default',
+          entities,
+          includePrivate: true,
+          sessionId: `mix-priv-${round}`,
+        }),
+        buildEntityCard(spy.engine, 'default', 'people/alpha', {
+          remote: true,
+          includeReferences: true,
+        }),
+        buildEntityCard(spy.engine, 'default', 'people/alpha', {
+          remote: false,
+          includeReferences: true,
+        }),
+        buildEntityCard(spy.engine, 'default', 'people/secret-person', { remote: true }),
+        buildEntityCard(spy.engine, 'default', 'people/secret-person', { remote: false }),
+      ]);
+
+      expect(pubPack).toEqual(soloPublicPack);
+      expect(privPack).toEqual(soloPrivatePack);
+      expect(pubCard).toEqual(soloPublicCard);
+      expect(privCard).toEqual(soloPrivateCard);
+      expect(pubSecret.found).toBe(false);
+      expect(privSecret.found).toBe(true);
+
+      const pubJson = JSON.stringify([pubPack, pubCard, pubSecret]);
+      expect(pubJson).not.toContain('people/secret-person');
+      expect(pubJson).not.toContain('PRIVATE_ONLY_BODY');
+      expect(pubJson).not.toContain('PRIVATE_FACT_ALPHA');
+    }
   });
 });

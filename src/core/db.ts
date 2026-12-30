@@ -136,20 +136,30 @@ export function _resetIdleTimeoutWarningForTests(): void {
  * pools). Defaults to 20s so short-lived CLI commands stay unchanged; long-lived
  * `gbrain serve` processes can set `GBRAIN_POOL_IDLE_TIMEOUT_S=300` (or `0` to
  * disable idle close) to avoid TCP+TLS reconnect spikes against remote Postgres.
+ * Capped at 86,400s (24h) so `seconds * 1000` can never overflow Bun/Node's
+ * signed 32-bit `setTimeout` limit (2,147,483s) into a 1ms timeout.
  */
+const MAX_IDLE_TIMEOUT_S = 86_400;
+
 export function resolveIdleTimeoutSeconds(
   env: Record<string, string | undefined> = process.env,
 ): number {
   const raw = env.GBRAIN_POOL_IDLE_TIMEOUT_S;
   if (raw !== undefined && raw !== '') {
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed) && Number.isInteger(parsed) && parsed >= 0) {
+    const trimmed = raw.trim();
+    const parsed = trimmed !== '' ? Number(trimmed) : Number.NaN;
+    if (
+      Number.isFinite(parsed) &&
+      Number.isInteger(parsed) &&
+      parsed >= 0 &&
+      parsed <= MAX_IDLE_TIMEOUT_S
+    ) {
       return parsed;
     }
     if (!warnedBadIdleTimeout) {
       warnedBadIdleTimeout = true;
       process.stderr.write(
-        `[gbrain] Ignoring invalid GBRAIN_POOL_IDLE_TIMEOUT_S=${JSON.stringify(raw)} (want a non-negative integer of seconds; 0 disables); using default ${DEFAULT_IDLE_TIMEOUT_S}s\n`,
+        `[gbrain] Ignoring invalid GBRAIN_POOL_IDLE_TIMEOUT_S=${JSON.stringify(raw)} (want an integer in 0..${MAX_IDLE_TIMEOUT_S} seconds; 0 disables); using default ${DEFAULT_IDLE_TIMEOUT_S}s\n`,
       );
     }
   }
